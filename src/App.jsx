@@ -8,6 +8,7 @@ import Pause from './components/Pause.jsx';
 import { GAME_ENGINE, useGame } from './hooks/useGame.js';
 import { useAppUpdate, useInstallPrompt } from './hooks/usePwa.js';
 import { loadScoreData, saveScoreData } from './services/scoreStorage.js';
+import { loadQualityChoice, saveQualityChoice } from './game3d/quality.js';
 import { playClick, setAudioEnabled, startMusic, stopMusic, unlockAudio } from './services/audioService.js';
 
 export default function App() {
@@ -19,6 +20,7 @@ export default function App() {
   const [paused, setPaused] = useState(false);
   const [countdown, setCountdown] = useState(null);
   const [levelBanner, setLevelBanner] = useState(null);
+  const [quality, setQuality] = useState(() => ({ choice: loadQualityChoice(), tier: null }));
   const levelBannerTimerRef = useRef(null);
   const { canPromptInstall, needsIosInstallHelp, promptInstall } = useInstallPrompt();
   const { updateAvailable, applyUpdate, dismissUpdate } = useAppUpdate();
@@ -37,6 +39,7 @@ export default function App() {
   const gameControls = useGame(canvasHostRef, {
     onScore: setScore,
     onCountdown: (value) => setCountdown(value || null),
+    onQualityChange: ({ choice, tier }) => setQuality({ choice, tier }),
     onLevelUp: (level) => {
       window.clearTimeout(levelBannerTimerRef.current);
       setLevelBanner(level);
@@ -113,6 +116,16 @@ export default function App() {
     });
   }, [screen, paused]);
 
+  const changeQuality = useCallback(
+    (choice) => {
+      playClick();
+      saveQualityChoice(choice);
+      setQuality((previous) => ({ ...previous, choice }));
+      gameControls.setQuality(choice);
+    },
+    [gameControls],
+  );
+
   const handleInstall = useCallback(() => {
     playClick();
     if (canPromptInstall) promptInstall();
@@ -154,6 +167,8 @@ export default function App() {
             soundEnabled={scoreData.soundEnabled}
             onToggleSound={toggleSound}
             onInstall={canPromptInstall || needsIosInstallHelp ? handleInstall : null}
+            quality={quality}
+            onQualityChange={changeQuality}
           />
         )}
         {screen === 'install-help' && (

@@ -1,6 +1,4 @@
 import { useCallback, useEffect, useRef } from 'react';
-import Phaser from 'phaser';
-import RunnerScene from '../game/RunnerScene.js';
 import { GAME_HEIGHT, GAME_WIDTH } from '../game/config.js';
 import { playCoin, playCollision, playJump, playLevelUp, playSlide } from '../services/audioService.js';
 
@@ -22,6 +20,8 @@ function bindGameEvents(events, optionsRef) {
   });
   events.on('countdown', (value) => optionsRef.current.onCountdown?.(value));
   events.on('auto-pause', () => optionsRef.current.onAutoPause?.());
+  // 3D only: the quality tier can step down on its own when the frame rate drops.
+  events.on('quality-changed', (quality) => optionsRef.current.onQualityChange?.(quality));
 }
 
 export function useGame(containerRef, options = {}) {
@@ -49,13 +49,21 @@ export function useGame(containerRef, options = {}) {
     let runner = null;
     let disposed = false;
 
-    import('../game3d/ThreeRunner.js').then(({ default: ThreeRunner }) => {
-      if (disposed) return;
-      runner = new ThreeRunner(container);
-      gameRef.current = runner;
-      bindGameEvents(runner.events, optionsRef);
-      runPendingAction(runner);
-    });
+    // ThreeRunner.create() waits for the CC0 textures (≈ 430 KB, cached by the service worker).
+    import('../game3d/ThreeRunner.js')
+      .then(({ default: ThreeRunner }) => (disposed ? null : ThreeRunner.create(container)))
+      .then((created) => {
+        if (!created) return;
+        if (disposed) {
+          created.destroy();
+          return;
+        }
+        runner = created;
+        gameRef.current = runner;
+        bindGameEvents(runner.events, optionsRef);
+        optionsRef.current.onQualityChange?.(runner.getQuality());
+        runPendingAction(runner);
+      });
 
     return () => {
       disposed = true;
@@ -68,36 +76,50 @@ export function useGame(containerRef, options = {}) {
   useEffect(() => {
     if (!containerRef.current || gameRef.current || GAME_ENGINE !== '2d') return undefined;
 
-    const game = new Phaser.Game({
-      type: Phaser.AUTO,
-      parent: containerRef.current,
-      width: GAME_WIDTH,
-      height: GAME_HEIGHT,
-      scale: {
-        mode: Phaser.Scale.FIT,
-        autoCenter: Phaser.Scale.CENTER_BOTH,
-      },
-      scene: [RunnerScene],
-      render: { antialias: true, roundPixels: true },
-      banner: false,
-    });
-    gameRef.current = game;
+    const container = containerRef.current;
+    let game = null;
+    let disposed = false;
 
-    game.events.once('ready', () => {
-      if (gameRef.current !== game) return;
-      const scene = game.scene.getScene('RunnerScene');
-      bindGameEvents(scene.events, optionsRef);
-
-      // Scene methods need the objects built in create(), which runs after the SVGs finish loading.
-      scene.events.once(Phaser.Scenes.Events.CREATE, () => {
-        if (gameRef.current !== game) return;
-        runPendingAction(scene);
+    const createPhaserGame = (Phaser, RunnerScene, parent) => {
+      const created = new Phaser.Game({
+        type: Phaser.AUTO,
+        parent,
+        width: GAME_WIDTH,
+        height: GAME_HEIGHT,
+        scale: {
+          mode: Phaser.Scale.FIT,
+          autoCenter: Phaser.Scale.CENTER_BOTH,
+        },
+        scene: [RunnerScene],
+        render: { antialias: true, roundPixels: true },
+        banner: false,
       });
+      gameRef.current = created;
+
+      created.events.once('ready', () => {
+        if (gameRef.current !== created) return;
+        const scene = created.scene.getScene('RunnerScene');
+        bindGameEvents(scene.events, optionsRef);
+
+        // Scene methods need the objects built in create(), which runs after the SVGs finish loading.
+        scene.events.once(Phaser.Scenes.Events.CREATE, () => {
+          if (gameRef.current !== created) return;
+          runPendingAction(scene);
+        });
+      });
+      return created;
+    };
+
+    // Phaser (~330 KB gzip) is only downloaded for the classic 2D version (?moteur=2d).
+    Promise.all([import('phaser'), import('../game/RunnerScene.js')]).then(([phaser, scene]) => {
+      if (!disposed) game = createPhaserGame(phaser.default, scene.default, container);
     });
 
     return () => {
+      disposed = true;
       sceneReadyRef.current = false;
       gameRef.current = null;
+      if (!game) return;
       game.destroy(true);
       // Phaser defers canvas removal to its next tick, which never comes if the game has not booted yet.
       game.canvas?.remove();
@@ -124,10 +146,18 @@ export function useGame(containerRef, options = {}) {
     getRunnerScene()?.resumeRun();
   }, [getRunnerScene]);
 
+  const setQuality = useCallback(
+    (choice) => {
+      if (GAME_ENGINE === '3d') getRunnerScene()?.setQualityChoice(choice);
+    },
+    [getRunnerScene],
+  );
+
   return {
     startRun,
     showPreview,
     pause,
     resume,
+    setQuality,
   };
 }

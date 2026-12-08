@@ -17,7 +17,7 @@ export default defineConfig({
     react(),
     VitePWA({
       registerType: 'prompt',
-      includeAssets: ['assets/**/*.svg', 'icons/*.svg', 'icons/*.png'],
+      includeAssets: ['assets/**/*.svg', 'icons/*.svg', 'icons/*.png', 'textures/*.webp'],
       workbox: {
         runtimeCaching: [
           {

@@ -72,3 +72,22 @@ des voies.
 
 `vercel.json` configure le build Vite, la sortie `dist` et le fallback de navigation
 vers `index.html`.
+## Rendu 3D réaliste et qualité graphique
+
+Le moteur 3D (three.js, `src/game3d/`) utilise des matériaux PBR, un ciel en shader qui sert aussi de
+carte d'environnement, un brouillard d'harmattan, des ombres portées et des textures CC0 de Poly Haven
+(`public/textures/`, voir `ASSETS-LICENSES.md`). Pour régénérer les textures : `npm run textures`.
+
+La qualité graphique s'adapte à l'appareil (`src/game3d/quality.js`) :
+
+- **Basse** : téléphones modestes, rendu logiciel. Pas d'ombres portées (ombres de contact
+  seulement), ombrage Lambert, résolution 1×, pas de post-traitement.
+- **Moyenne** : téléphones récents, Mac Intel (2015…). PBR, reflets du ciel, ombres 1024,
+  résolution jusqu'à 1,25×.
+- **Haute** : ordinateurs récents. Ombres douces 2048, résolution jusqu'à 1,75×, léger bloom,
+  étalonnage chaud et vignettage.
+
+En mode **Auto** (par défaut), le palier est choisi d'après l'appareil et la carte graphique, puis
+baisse d'un cran si le jeu tourne sous 45 images/s pendant 4 secondes. Le joueur peut forcer un
+palier dans le menu (« Qualité graphique ») ; `?qualite=bas|moyen|haut` le force aussi pour les tests.
+La version 2D (`?moteur=2d`) charge Phaser à la demande uniquement.

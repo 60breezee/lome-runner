@@ -1,6 +1,42 @@
 import { GAME_ENGINE } from '../hooks/useGame.js';
+import { QUALITY_CHOICES } from '../game3d/quality.js';
 
-export default function MainMenu({ bestScore, onPlay, onInstructions, soundEnabled, onToggleSound, onInstall }) {
+const TIER_LABELS = { bas: 'basse', moyen: 'moyenne', haut: 'haute' };
+
+function QualityPicker({ quality, onChange }) {
+  return (
+    <div className="quality-picker">
+      <span id="quality-label" className="quality-label">
+        Qualité graphique
+        {quality.choice === 'auto' && quality.tier ? ` · ${TIER_LABELS[quality.tier]}` : ''}
+      </span>
+      <div className="quality-options" role="group" aria-labelledby="quality-label">
+        {QUALITY_CHOICES.map(({ id, label }) => (
+          <button
+            key={id}
+            type="button"
+            aria-pressed={quality.choice === id}
+            className="quality-option"
+            onClick={() => onChange(id)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export default function MainMenu({
+  bestScore,
+  onPlay,
+  onInstructions,
+  soundEnabled,
+  onToggleSound,
+  onInstall,
+  quality,
+  onQualityChange,
+}) {
   return (
     <section className="screen-overlay menu-screen">
       <span className="eyebrow">LOMÉ · TOGO</span>
@@ -18,6 +54,7 @@ export default function MainMenu({ bestScore, onPlay, onInstructions, soundEnabl
             {soundEnabled ? 'Son' : 'Muet'}
           </button>
         </div>
+        {GAME_ENGINE === '3d' && quality && <QualityPicker quality={quality} onChange={onQualityChange} />}
         {onInstall && (
           <button className="install-button" type="button" onClick={onInstall}>
             Installer l'appli sur l'écran d'accueil

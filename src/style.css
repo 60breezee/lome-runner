@@ -220,6 +220,48 @@ button:focus-visible {
   text-decoration: none;
 }
 
+.quality-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  padding: 8px;
+  border-radius: 18px;
+  background: rgb(24 22 20 / 72%);
+}
+
+.quality-label {
+  padding: 0 6px;
+  color: rgb(241 227 198 / 80%);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+}
+
+.quality-options {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+}
+
+.quality-option {
+  min-height: 40px;
+  border-radius: 12px;
+  background: transparent;
+  color: #f1e3c6;
+  font-size: 15px;
+  font-weight: 700;
+  transition:
+    background-color 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    color 150ms cubic-bezier(0.23, 1, 0.32, 1),
+    transform 90ms ease;
+}
+
+.quality-option[aria-pressed='true'] {
+  background: #f1e3c6;
+  color: #181614;
+}
+
 .install-button {
   width: 100%;
   border: 2px solid #f4b400;
