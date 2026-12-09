@@ -8,14 +8,26 @@ import {
   getWallChance,
   pickObstacleKey,
 } from '../game/difficulty.js';
-import { coinMaterial, disposeModelCache, farMaterial, flatMaterial, getModelGeometry } from './modelKit.js';
-import { createRunnerModel, poseRunner } from './runnerModel.js';
+import { MaterialLibrary } from './materials.js';
+import { createModel, disposeModelCache, HOUSE_KEYS, SHOP_KEYS } from './modelKit.js';
+import { FrameRateMonitor, TIER_SETTINGS, TIERS, detectTier, loadQualityChoice } from './quality.js';
+import { createRunnerModel, disposeRunnerModel, poseRunner } from './runnerModel.js';
+import { createEnvironment, createSkyDome, FOG_COLOR } from './sky.js';
 import {
+  createBlobTexture,
+  createCanopyTexture,
+  createCloudTexture,
   createCurbTexture,
+  createDetailTexture,
+  createFrondTexture,
+  createGroundNormal,
   createGroundTexture,
+  createRoadNormal,
   createRoadTexture,
+  createSidewalkNormal,
   createSidewalkTexture,
-  createSkyTexture,
+  createSignAtlas,
+  loadTextureImages,
 } from './textures.js';
 
 // Gameplay keeps the 2D "depth" units (0 = horizon, 0.93 = runner) so difficulty and collisions match exactly;
@@ -33,12 +45,26 @@ const WORLD_CENTER_Z = (WORLD_NEAR + WORLD_FAR) / 2;
 const ROAD_TILE_LENGTH = 24;
 const DECOR_SPACING = 12;
 const JUMP_HEIGHT = 2.1;
-const HORIZON_COLOR = '#cbeaf3';
 const WALL_KEYS = ['worksite', 'gate'];
 const COUNTDOWN_STEP_MS = 750;
 const DESIGN_ASPECT = 390 / 844;
 const DESIGN_FOV = 68;
 const MAX_HORIZONTAL_FOV = 95;
+// Warm late-afternoon sun from behind-left of the camera: long shadows reach across the road and
+// the rear of every vehicle (what the player reads) stays lit.
+const SUN_OFFSET = new THREE.Vector3(-9, 7.5, 7);
+// Contact-shadow footprints (width × length, metres) under each obstacle.
+const BLOB_SIZES = {
+  taxi: [2.1, 4.2],
+  sedan: [2.1, 4.4],
+  minibus: [2.2, 5],
+  pickup: [2.2, 4.8],
+  tricycle: [1.9, 3.4],
+  zemidjan: [0.9, 2.1],
+  market: [2.2, 1.7],
+  worksite: [2.2, 1.6],
+  gate: [2.4, 0.6],
+};
 
 const depthToZ = (depth) => (depth - GAMEPLAY.collisionDepth) * DEPTH_TO_Z;
 const easeOutSine = (t) => Math.sin((t * Math.PI) / 2);
@@ -63,8 +89,15 @@ class Emitter {
 }
 
 export default class ThreeRunner {
-  constructor(container) {
+  // Loads the photographic textures first; missing files fall back to procedural ones.
+  static async create(container) {
+    const images = await loadTextureImages();
+    return new ThreeRunner(container, images);
+  }
+
+  constructor(container, images = {}) {
     this.container = container;
+    this.images = images;
     this.events = new Emitter();
     this.disposables = [];
     this.obstaclePool = [];
@@ -74,17 +107,22 @@ export default class ThreeRunner {
     this.decor = [];
     this.clouds = [];
     this.scrollingTextures = [];
+    this.groundSurfaces = [];
+    this.blobs = [];
     this.cameraX = 0;
     this.shakeMs = 0;
     this.clockMs = 0;
 
     this.setupRenderer();
+    this.setupQuality();
     this.buildWorld();
     this.createPools();
-    this.runnerModel = createRunnerModel();
+    this.runnerModel = createRunnerModel(this.library);
     this.scene.add(this.runnerModel.root);
+    this.runnerBlob = this.addBlob(this.scene, 0.9, 0.9);
     this.resetRunState();
     this.setupControls();
+    this.applyQuality(this.tier);
 
     this.lastFrame = performance.now();
     this.frame = this.frame.bind(this);
@@ -93,19 +131,114 @@ export default class ThreeRunner {
 
   setupRenderer() {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.75));
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.0;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.canvas = this.renderer.domElement;
     this.container.appendChild(this.canvas);
 
     this.scene = new THREE.Scene();
-    this.scene.fog = new THREE.Fog(HORIZON_COLOR, 28, 92);
+    this.scene.fog = new THREE.FogExp2(FOG_COLOR, 0.0135);
     this.camera = new THREE.PerspectiveCamera(DESIGN_FOV, DESIGN_ASPECT, 0.3, 170);
 
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(this.container);
+  }
+
+  setupQuality() {
+    this.textures = {
+      detail: this.track(createDetailTexture(this.images)),
+      frond: this.track(createFrondTexture()),
+      canopy: this.track(createCanopyTexture()),
+      signs: this.track(createSignAtlas()),
+      blob: this.track(createBlobTexture()),
+    };
+    this.library = new MaterialLibrary(this.textures);
+    this.detectedTier = detectTier(this.renderer).tier;
+    this.qualityChoice = loadQualityChoice();
+    this.tier = this.qualityChoice === 'auto' ? this.detectedTier : this.qualityChoice;
+    this.library.setKind(TIER_SETTINGS[this.tier].materials);
+    this.frameMonitor = new FrameRateMonitor({
+      onSlow: () => {
+        if (this.qualityChoice !== 'auto') return;
+        const index = TIERS.indexOf(this.tier);
+        if (index > 0) this.applyQuality(TIERS[index - 1]);
+      },
+    });
+  }
+
+  // Public: the menu calls this with 'auto' | 'bas' | 'moyen' | 'haut'.
+  setQualityChoice(choice) {
+    this.qualityChoice = choice;
+    this.applyQuality(choice === 'auto' ? this.detectedTier : choice);
+  }
+
+  getQuality() {
+    return { choice: this.qualityChoice, tier: this.tier, detected: this.detectedTier };
+  }
+
+  applyQuality(tier) {
+    const settings = TIER_SETTINGS[tier];
+    this.tier = tier;
+    this.frameMonitor.reset();
+    const { renderer, scene } = this;
+
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, settings.maxPixelRatio));
+    renderer.shadowMap.enabled = settings.shadows;
+    renderer.shadowMap.type = settings.shadowType === 'pcfsoft' ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
+    if (settings.shadows && this.sun.shadow.mapSize.x !== settings.shadowMapSize) {
+      this.sun.shadow.mapSize.set(settings.shadowMapSize, settings.shadowMapSize);
+      this.sun.shadow.map?.dispose();
+      this.sun.shadow.map = null;
+    }
+    this.sun.shadow.radius = settings.shadowType === 'pcfsoft' ? 3 : 1;
+
+    this.library.setKind(settings.materials);
+    this.library.apply(scene);
+    this.groundSurfaces.forEach((surface) => this.applyGroundMaterial(surface, settings));
+    this.library.get('blob').opacity = settings.blobOpacity;
+
+    if (settings.environment) {
+      this.environmentTarget ??= createEnvironment(renderer, SUN_OFFSET);
+      scene.environment = this.environmentTarget.texture;
+      scene.environmentIntensity = 0.75;
+      this.hemisphere.intensity = 0.55;
+    } else {
+      scene.environment = null;
+      this.hemisphere.intensity = 1.5;
+    }
+    this.clouds.forEach((cloud, index) => {
+      cloud.group.visible = index < settings.clouds;
+    });
+    // The second row of buildings only shows on wide screens; the low tier skips it.
+    this.decor.forEach(({ mesh }) => {
+      if (mesh.userData.backRow) mesh.visible = settings.backRow;
+    });
+    scene.traverse((object) => {
+      if (object.material && !Array.isArray(object.material)) object.material.needsUpdate = true;
+    });
+
+    if (settings.postprocessing) this.enablePostprocessing();
+    else this.disablePostprocessing();
     this.resize();
+    this.events.emit('quality-changed', this.getQuality());
+  }
+
+  enablePostprocessing() {
+    if (this.composer || this.composerLoading) return;
+    this.composerLoading = true;
+    import('./postfx.js').then(({ createComposer }) => {
+      this.composerLoading = false;
+      if (this.destroyed || !TIER_SETTINGS[this.tier].postprocessing) return;
+      this.composer = createComposer(this.renderer, this.scene, this.camera);
+      this.resize();
+    });
+  }
+
+  disablePostprocessing() {
+    this.composer?.dispose();
+    this.composer = null;
   }
 
   resize() {
@@ -113,6 +246,7 @@ export default class ThreeRunner {
     const height = this.container.clientHeight || 844;
     const aspect = width / height;
     this.renderer.setSize(width, height, false);
+    this.composer?.setSize(width, height, this.renderer.getPixelRatio());
     // Narrower screens widen the vertical FOV so the three lanes stay framed;
     // wider screens cap the horizontal FOV to avoid a fish-eye look.
     const designHalf = Math.tan(THREE.MathUtils.degToRad(DESIGN_FOV / 2));
@@ -126,23 +260,24 @@ export default class ThreeRunner {
   }
 
   track(resource) {
-    this.disposables.push(resource);
+    if (resource) this.disposables.push(resource);
     return resource;
   }
 
   buildWorld() {
     const { scene } = this;
-    scene.background = this.track(createSkyTexture(0.38, HORIZON_COLOR));
-
-    scene.add(new THREE.HemisphereLight(0xe6f6ff, 0xb5532f, 2.1));
-    const sun = new THREE.DirectionalLight(0xfff1d6, 2.4);
-    sun.position.set(-5, 14, 5);
+    this.hemisphere = new THREE.HemisphereLight(0xd6e6f0, 0xa4583a, 0.55);
+    scene.add(this.hemisphere);
+    const sun = new THREE.DirectionalLight(0xffe0b5, 3.1);
+    sun.position.set(0, 0, -7).add(SUN_OFFSET);
     sun.target.position.set(0, 0, -7);
     sun.castShadow = true;
     sun.shadow.mapSize.set(1024, 1024);
-    Object.assign(sun.shadow.camera, { left: -10, right: 10, top: 16, bottom: -16, near: 1, far: 45 });
-    sun.shadow.bias = -0.0008;
+    Object.assign(sun.shadow.camera, { left: -13, right: 13, top: 20, bottom: -18, near: 1, far: 50 });
+    sun.shadow.bias = -0.0004;
+    sun.shadow.normalBias = 0.03;
     scene.add(sun, sun.target);
+    this.sun = sun;
 
     this.buildGround();
     this.buildSky();
@@ -160,40 +295,84 @@ export default class ThreeRunner {
     return mesh;
   }
 
-  scrollingMaterial(texture, tileLength) {
+  scroll(texture, tileLength) {
+    if (!texture) return null;
     this.track(texture);
     this.scrollingTextures.push({ texture, tileLength });
-    const anisotropy = this.renderer.capabilities.getMaxAnisotropy();
-    texture.anisotropy = Math.min(8, anisotropy);
-    return this.track(new THREE.MeshLambertMaterial({ map: texture }));
+    texture.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
+    return texture;
+  }
+
+  // Ground surfaces keep their textures; only the shading model changes with the tier.
+  groundSurface(meshes, { map, normalMap = null, normalScale = 1, roughness = 0.9, color = 0xffffff }) {
+    const surface = { meshes, map, normalMap, normalScale, roughness, color, material: null };
+    this.groundSurfaces.push(surface);
+    return surface;
+  }
+
+  applyGroundMaterial(surface, settings) {
+    surface.material?.dispose();
+    const { map, normalMap, normalScale, roughness, color } = surface;
+    surface.material =
+      settings.materials === 'pbr'
+        ? new THREE.MeshStandardMaterial({
+            map,
+            color,
+            roughness,
+            metalness: 0,
+            normalMap,
+            normalScale: new THREE.Vector2(normalScale, normalScale),
+          })
+        : new THREE.MeshLambertMaterial({ map, color });
+    surface.meshes.forEach((mesh) => {
+      mesh.material = surface.material;
+    });
   }
 
   buildGround() {
-    const roadMaterial = this.scrollingMaterial(
+    const { images } = this;
+    const placeholder = new THREE.MeshBasicMaterial();
+    this.track(placeholder);
+
+    const roadMap = this.scroll(
       createRoadTexture({
         roadWidth: ROAD_WIDTH,
         laneWidth: LANE_WIDTH,
         tileLength: ROAD_TILE_LENGTH,
         repeatY: WORLD_LENGTH / ROAD_TILE_LENGTH,
+        images,
       }),
       ROAD_TILE_LENGTH,
     );
-    this.addPlane(ROAD_WIDTH, WORLD_LENGTH, roadMaterial);
+    const roadNormal = this.scroll(createRoadNormal(images, ROAD_WIDTH / 3, WORLD_LENGTH / 3), 3);
+    this.groundSurface([this.addPlane(ROAD_WIDTH, WORLD_LENGTH, placeholder)], {
+      map: roadMap,
+      normalMap: roadNormal,
+      normalScale: 0.8,
+      roughness: 0.88,
+    });
 
-    const curbMaterial = this.scrollingMaterial(createCurbTexture(WORLD_LENGTH / 2), 2);
-    const sidewalkMaterial = this.scrollingMaterial(createSidewalkTexture(WORLD_LENGTH / 2), 2);
+    const curbMap = this.scroll(createCurbTexture(WORLD_LENGTH / 2), 2);
+    const sidewalkMap = this.scroll(createSidewalkTexture(images, 2, WORLD_LENGTH / 1.1), 1.1);
+    const sidewalkNormal = this.scroll(createSidewalkNormal(images, 2, WORLD_LENGTH / 1.1), 1.1);
     const groundWidth = 60;
-    const groundMaterial = this.scrollingMaterial(createGroundTexture(groundWidth / 16, WORLD_LENGTH / 16), 16);
-    const sidewalkBody = this.track(new THREE.MeshLambertMaterial({ color: 0xb5a68c }));
+    const groundMap = this.scroll(createGroundTexture(images, groundWidth / 5, WORLD_LENGTH / 5), 5);
+    const groundNormal = this.scroll(createGroundNormal(images, groundWidth / 5, WORLD_LENGTH / 5), 5);
+    const sidewalkBody = this.track(new THREE.MeshLambertMaterial({ color: 0x9c9284 }));
 
+    const curbs = [];
+    const sidewalks = [];
+    const grounds = [];
     [-1, 1].forEach((side) => {
       const curbX = side * (ROAD_WIDTH / 2 + CURB_WIDTH / 2);
-      this.addPlane(CURB_WIDTH, WORLD_LENGTH, curbMaterial, { x: curbX, y: CURB_HEIGHT + 0.002 });
-      this.addPlane(CURB_HEIGHT, WORLD_LENGTH, curbMaterial, {
-        x: side * (ROAD_WIDTH / 2),
-        y: CURB_HEIGHT / 2,
-        rotateZ: (-side * Math.PI) / 2,
-      });
+      curbs.push(this.addPlane(CURB_WIDTH, WORLD_LENGTH, placeholder, { x: curbX, y: CURB_HEIGHT + 0.002 }));
+      curbs.push(
+        this.addPlane(CURB_HEIGHT, WORLD_LENGTH, placeholder, {
+          x: side * (ROAD_WIDTH / 2),
+          y: CURB_HEIGHT / 2,
+          rotateZ: (-side * Math.PI) / 2,
+        }),
+      );
 
       const sidewalkX = side * (ROAD_WIDTH / 2 + CURB_WIDTH + SIDEWALK_WIDTH / 2);
       const body = new THREE.Mesh(
@@ -202,56 +381,49 @@ export default class ThreeRunner {
       );
       body.position.set(sidewalkX, CURB_HEIGHT / 2, WORLD_CENTER_Z);
       this.scene.add(body);
-      this.addPlane(SIDEWALK_WIDTH, WORLD_LENGTH, sidewalkMaterial, { x: sidewalkX, y: CURB_HEIGHT + 0.002 });
+      sidewalks.push(
+        this.addPlane(SIDEWALK_WIDTH, WORLD_LENGTH, placeholder, { x: sidewalkX, y: CURB_HEIGHT + 0.002 }),
+      );
 
-      this.addPlane(groundWidth, WORLD_LENGTH, groundMaterial, {
-        x: side * (ROAD_WIDTH / 2 + groundWidth / 2),
-        y: -0.001,
-      });
+      grounds.push(
+        this.addPlane(groundWidth, WORLD_LENGTH, placeholder, {
+          x: side * (ROAD_WIDTH / 2 + groundWidth / 2),
+          y: -0.001,
+        }),
+      );
     });
+    this.groundSurface(curbs, { map: curbMap, roughness: 0.85 });
+    this.groundSurface(sidewalks, { map: sidewalkMap, normalMap: sidewalkNormal, normalScale: 0.7, roughness: 0.9 });
+    this.groundSurface(grounds, { map: groundMap, normalMap: groundNormal, normalScale: 1.1, roughness: 0.97 });
   }
 
   buildSky() {
-    const skyline = new THREE.Mesh(getModelGeometry('skyline'), farMaterial);
+    const dome = createSkyDome(SUN_OFFSET);
+    this.track(dome.geometry);
+    this.track(dome.material);
+    this.skyDome = dome;
+    this.scene.add(dome);
+
+    const skyline = createModel('skyline', this.library);
     skyline.position.set(0, 0, -108);
     this.scene.add(skyline);
 
-    const sunDisc = new THREE.Mesh(
-      this.track(new THREE.CircleGeometry(4, 28)),
-      this.track(new THREE.MeshBasicMaterial({ color: 0xffe08a, fog: false })),
-    );
-    const halo = new THREE.Mesh(
-      this.track(new THREE.CircleGeometry(8, 28)),
-      this.track(new THREE.MeshBasicMaterial({ color: 0xffe08a, fog: false, transparent: true, opacity: 0.25 })),
-    );
-    sunDisc.position.set(26, 34, -112);
-    halo.position.set(26, 34, -112.2);
-    this.scene.add(halo, sunDisc);
-
-    const cloudMaterial = this.track(
-      new THREE.MeshLambertMaterial({ color: 0xffffff, emissive: 0xaab4bc, fog: false, flatShading: true }),
-    );
-    const puff = this.track(new THREE.IcosahedronGeometry(1, 1));
     [
-      [-28, 30, 1.2, 1.6],
-      [10, 38, 1, 1.1],
-      [38, 26, 0.9, 1.3],
-    ].forEach(([x, y, size, speed]) => {
-      const cloud = new THREE.Group();
-      [
-        [0, 0, 3.2],
-        [-3, -0.5, 2.4],
-        [3, -0.6, 2.2],
-        [1.2, 1.2, 2.2],
-      ].forEach(([dx, dy, radius]) => {
-        const mesh = new THREE.Mesh(puff, cloudMaterial);
-        mesh.position.set(dx * size, dy * size, 0);
-        mesh.scale.set(radius * size, radius * size * 0.7, radius * size * 0.6);
-        cloud.add(mesh);
-      });
-      cloud.position.set(x, y, -100);
-      this.scene.add(cloud);
-      this.clouds.push({ group: cloud, speed });
+      [-34, 30, 30, 1.2, 1],
+      [14, 40, 24, 1.0, 2],
+      [44, 27, 34, 0.9, 3],
+      [-6, 22, 20, 1.4, 4],
+    ].forEach(([x, y, width, speed, seed]) => {
+      const texture = this.track(createCloudTexture(seed));
+      const material = this.track(
+        new THREE.SpriteMaterial({ map: texture, fog: false, transparent: true, depthWrite: false, opacity: 0.85 }),
+      );
+      const sprite = new THREE.Sprite(material);
+      sprite.scale.set(width, width * 0.375, 1);
+      sprite.position.set(x, y, -130);
+      sprite.renderOrder = 0;
+      this.scene.add(sprite);
+      this.clouds.push({ group: sprite, speed });
     });
   }
 
@@ -259,46 +431,62 @@ export default class ThreeRunner {
     const count = Math.ceil(WORLD_LENGTH / DECOR_SPACING);
     const houseX = ROAD_WIDTH / 2 + CURB_WIDTH + SIDEWALK_WIDTH + 1.8;
     const palmX = ROAD_WIDTH / 2 + CURB_WIDTH + 1.5;
+    const poleX = ROAD_WIDTH / 2 + CURB_WIDTH + 0.35;
     // Back row only shows up on wide (landscape) screens; frustum culling skips it in portrait.
     const backRowX = houseX + 6.5;
     [-1, 1].forEach((side) => {
       const facing = side > 0 ? Math.PI : 0;
       for (let index = 0; index < count; index += 1) {
         const z = WORLD_NEAR - index * DECOR_SPACING;
-        const key = (index + (side > 0 ? 1 : 0)) % 2 === 0 ? 'house' : 'shop';
+        const variant = index + (side > 0 ? 3 : 0);
+        const key = variant % 2 === 0 ? HOUSE_KEYS[(variant / 2) % HOUSE_KEYS.length] : SHOP_KEYS[Math.floor(variant / 2) % SHOP_KEYS.length];
         this.addDecor(key, side * houseX, z, facing, count);
-        this.addDecor('palm', side * palmX, z - DECOR_SPACING / 2, index * 1.7, count);
-        this.addDecor('house', side * backRowX, z - DECOR_SPACING / 2, facing, count);
-        if (index % 2 === 0) this.addDecor('palm', side * (backRowX - 3.4), z, index * 2.3, count);
+        this.addDecor('wall', side * (houseX - 1.3), z - DECOR_SPACING / 2, facing, count);
+        const tree = (index + (side > 0 ? 1 : 0)) % 3 === 2 ? 'neem' : index % 2 ? 'palm2' : 'palm';
+        this.addDecor(tree, side * (tree === 'neem' ? palmX + 0.4 : palmX), z - DECOR_SPACING / 2, index * 1.7, count);
+        if (side < 0) this.addDecor('pole', side * poleX, z - 3, 0, count);
+        const backKey = HOUSE_KEYS[(index + 1) % HOUSE_KEYS.length];
+        this.addDecor(backKey, side * backRowX, z - DECOR_SPACING / 2, facing, count, { backRow: true });
+        if (index % 2 === 0) this.addDecor('palm', side * (backRowX - 3.4), z, index * 2.3, count, { backRow: true });
       }
     });
   }
 
-  addDecor(key, x, z, rotationY, count) {
-    const mesh = new THREE.Mesh(getModelGeometry(key), flatMaterial);
-    mesh.position.set(x, 0, z);
+  addDecor(key, x, z, rotationY, count, { backRow = false } = {}) {
+    const isTree = key === 'palm' || key === 'palm2' || key === 'neem';
+    const mesh = createModel(key, this.library, { castShadow: !backRow, receiveShadow: !isTree });
+    mesh.position.set(x, isTree || key === 'pole' ? CURB_HEIGHT : 0, z);
     mesh.rotation.y = rotationY;
-    if (key === 'palm') mesh.position.y = CURB_HEIGHT;
-    // Palms behind the camera would drop large shadows on the road with no visible source.
-    mesh.castShadow = key !== 'palm';
-    mesh.receiveShadow = true;
+    mesh.userData.backRow = backRow;
     this.scene.add(mesh);
     this.decor.push({ mesh, initialZ: z, span: count * DECOR_SPACING });
+  }
+
+  addBlob(parent, width, length) {
+    const geometry = this.blobGeometry ?? this.track(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2));
+    this.blobGeometry = geometry;
+    const blob = new THREE.Mesh(geometry, this.library.get('blob'));
+    blob.userData.material = 'blob';
+    blob.scale.set(width, 1, length);
+    blob.position.y = 0.012;
+    blob.renderOrder = 1;
+    parent.add(blob);
+    return blob;
   }
 
   createPools() {
     Object.keys(OBSTACLES).forEach((key) => {
       for (let index = 0; index < GAMEPLAY.poolSizes.obstaclesPerType; index += 1) {
-        const mesh = new THREE.Mesh(getModelGeometry(key), flatMaterial);
-        mesh.castShadow = true;
+        const mesh = createModel(key, this.library, { castShadow: true, receiveShadow: true });
+        const [width, length] = BLOB_SIZES[key] ?? [2, 3];
+        this.addBlob(mesh, width, length);
         mesh.visible = false;
         this.scene.add(mesh);
         this.obstaclePool.push({ mesh, key, active: false, cleared: false, depth: 0, lane: 0 });
       }
     });
     for (let index = 0; index < GAMEPLAY.poolSizes.coins; index += 1) {
-      const mesh = new THREE.Mesh(getModelGeometry('coin'), coinMaterial);
-      mesh.castShadow = true;
+      const mesh = createModel('coin', this.library, { castShadow: true });
       mesh.visible = false;
       this.scene.add(mesh);
       this.coinPool.push({ mesh, key: 'coin', active: false, depth: 0, lane: 0, collectMs: 0 });
@@ -369,11 +557,14 @@ export default class ThreeRunner {
 
   frame(now) {
     this.frameHandle = requestAnimationFrame(this.frame);
-    const delta = Math.min(now - this.lastFrame, GAMEPLAY.maxFrameDeltaMs);
+    const rawDelta = now - this.lastFrame;
+    const delta = Math.min(rawDelta, GAMEPLAY.maxFrameDeltaMs);
     this.lastFrame = now;
     this.clockMs += delta;
     this.update(delta);
-    this.renderer.render(this.scene, this.camera);
+    this.frameMonitor.sample(rawDelta, this.canControl() && !document.hidden);
+    if (this.composer) this.composer.render();
+    else this.renderer.render(this.scene, this.camera);
   }
 
   update(delta) {
@@ -389,6 +580,17 @@ export default class ThreeRunner {
     }
     this.animateRunner(this.isPaused ? 0 : delta);
     this.updateCamera(delta);
+    this.updateAtmosphere();
+  }
+
+  // Visual only: the runner's contact shadow stays on the ground and fades during a jump,
+  // and the sky dome follows the camera.
+  updateAtmosphere() {
+    const { root } = this.runnerModel;
+    const lift = Math.min(1, root.position.y / JUMP_HEIGHT);
+    this.runnerBlob.position.set(root.position.x, 0.012, 0.05);
+    this.runnerBlob.scale.set(0.95 - lift * 0.4, 1, 0.95 - lift * 0.4);
+    this.skyDome.position.copy(this.camera.position);
   }
 
   updateCountdown(delta) {
@@ -806,6 +1008,7 @@ export default class ThreeRunner {
   }
 
   destroy() {
+    this.destroyed = true;
     cancelAnimationFrame(this.frameHandle);
     this.resizeObserver.disconnect();
     window.removeEventListener('keydown', this.keyHandler);
@@ -815,6 +1018,11 @@ export default class ThreeRunner {
     this.canvas.removeEventListener('pointerup', this.pointerUp);
     this.events.clear();
     this.disposables.forEach((resource) => resource.dispose());
+    this.groundSurfaces.forEach((surface) => surface.material?.dispose());
+    this.disablePostprocessing();
+    this.environmentTarget?.dispose();
+    this.library.dispose();
+    disposeRunnerModel(this.runnerModel);
     disposeModelCache();
     this.renderer.dispose();
     this.canvas.remove();
