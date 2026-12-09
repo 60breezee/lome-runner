@@ -11,6 +11,7 @@
     "format": "prettier --write .",
     "test:logic": "node scripts/verify-logic.mjs",
     "icons": "node scripts/generate-icons.mjs",
+    "textures": "node scripts/build-textures.mjs",
     "deploy": "npm run build && npx --yes wrangler@latest pages deploy dist --project-name lome-runner --branch main --commit-dirty=true"
   },
   "dependencies": {
